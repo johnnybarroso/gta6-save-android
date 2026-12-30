@@ -1,0 +1,69 @@
+[package]
+name = "gta6save"
+version = "4.2.0"
+edition = "2024"
+description = "Move GTA VI saves between PS5 and any PC emulator (Victory, Mandy, VODKA, LarpCity, ...), and between emulators."
+license = "MIT"
+repository = "https://github.com/Noamb15/gta6-save-to-anything"
+authors = ["Noamb15"]
+
+[dependencies]
+aes = "0.9.4"
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+ctr = "0.10.1"
+flate2 = "1.1.11"
+png = "0.18.1"
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+sha2 = "0.11.2"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+
+# the window: not in the website's build (src/web.rs)
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+eframe = { version = "0.37.0", default-features = false, features = ["clipboard", "default_fonts", "glow", "system_fonts"] }
+# the same fallback fonts as the window (Chinese, Arabic, ...), for the Save Card (src/gui/save_card.rs)
+egui_system_font_provider = "0.37.0"
+rfd = "0.18.0"
+raw-window-handle = "0.6.2"
+# the Xbox sign-in with a code (src/xbox_code.rs)
+ring = "0.17.14"
+ureq = { version = "3.5", default-features = false, features = ["rustls"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_WindowsAndMessaging"] }
+
+# Linux: the window on X11 and Wayland. Their system libraries are opened when the app starts (dlopen), so the
+# app doesn't need them to be built, and works with whichever the desktop has.
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.37.0", default-features = false, features = ["x11", "wayland"] }
+fontique = { version = "0.11", default-features = false, features = ["fontconfig-dlopen"] }
+winit = { version = "0.30", default-features = false, features = ["wayland-dlopen", "wayland-csd-adwaita"] }
+
+[[bin]]
+name = "GTA6-Save-to-Anything"
+path = "src/bin/anything_app.rs"
+
+# The converter on the website: site/build.sh builds it with --features web for wasm32-wasip1
+[[bin]]
+name = "gta6save-web"
+path = "src/bin/web.rs"
+required-features = ["web"]
+
+[features]
+web = []
+
+[profile.release]
+opt-level = 3
+# not lto = true with one codegen unit: that built 10 times slower, for files 10% smaller and 0.06 s per conversion
+lto = false
+codegen-units = 16
+strip = true
+
+# the Windows files for a release: 10% smaller, about 2 minutes to build (cargo build --profile dist --bins)
+[profile.dist]
+inherits = "release"
+lto = true
+codegen-units = 1
+
+[build-dependencies]
+embed-resource = "3.0.12"
