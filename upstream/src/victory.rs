@@ -1,0 +1,1406 @@
+//! Victory's side: its fixed save layout (from Victory's save_share.rs), the slot files, and reading
+//! this PC's Victory saves and profile.
+
+use crate::asav::{joaat_signed, put_u32};
+use crate::places::{self, env_dir};
+use crate::{Error, Log, Result};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub const TITLE_ID: &str = "7952987A";
+pub const VICTORY_USER: &str = "0009000000000001"; // Victory's one player
+pub const VICTORY_SCID: &str = "00000000-0000-0000-0000-00007952987a"; // GTA VI
+
+pub fn zip_root() -> String {
+    format!("saves/{}/{}/", VICTORY_USER, VICTORY_SCID)
+}
+
+pub fn fnv1a64(text: &str) -> u64 {
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    for c in text.bytes() {
+        h = (h ^ c as u64).wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+pub fn slot_folder(name: &str) -> String {
+    format!("{}~{:016x}", name, fnv1a64(name))
+}
+
+pub fn build_manifest(name: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for s in [name, name, "Save Game Data", "Save Game Header"] {
+        out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+    out
+}
+
+/// The 296-byte "Save Game Header" (file '1') for a slot whose data file ('0') is f0.
+pub fn build_header_file(f0: &[u8]) -> Vec<u8> {
+    let mut f1 = vec![0u8; 0x128];
+    put_u32(&mut f1, 0x00, 6);
+    put_u32(&mut f1, 0x04, f0.len() as u32);
+    let h0 = joaat_signed(f0, 0);
+    put_u32(&mut f1, 0x08, h0);
+    f1[0x10..0x18].copy_from_slice(&f0[0x20..0x28]); // timestamp
+    f1[0x18..0x1C].copy_from_slice(&f0[0x154..0x158]); // slot info
+    f1[0x1C..0x20].copy_from_slice(&f0[0x18..0x1C]); // compressed size
+    f1[0x20..0x24].copy_from_slice(&f0[0x1C..0x20]); // decompressed size
+    f1[0x24..0x124].copy_from_slice(&f0[0x28..0x128]); // title (UTF-16)
+    let mut h = 0u32;
+    for (a, b) in [(0x10, 0x18), (0x24, 0x124), (0x18, 0x1C), (0x1C, 0x20), (0x20, 0x24), (0x08, 0x0C)] {
+        h = joaat_signed(&f1[a..b], h);
+    }
+    put_u32(&mut f1, 0x0C, h);
+    f1
+}
+
+/// The PC emulators this tool works with. All keep GTA VI's saves in the same Xbox layout
+/// (<data>\7952987A\saves\<user>\<scid>\<Name>~<FNV-1a 64>\v<N>\{0, 1, manifest}) with the same files:
+/// their save code (xgamesave.rs) is the same in every one of them (container folder names, manifest,
+/// file names, and the "highest complete v<N> wins" rule). Only the data folder, the program name and how
+/// saves get in differ. LarpCity also keeps a "blobs" file per version (and reads versions without it).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Emu {
+    /// VIctory: imports a zip with F1 > IMPORT SAVE (paths start with "saves/")
+    Victory,
+    /// Mandy (Leonida launcher): Saves > Restore takes a zip whose paths start at the user folder
+    Mandy,
+    /// VODKA (skuza-oss/vodka): no save import, so saves are written into its save folder (after a backup)
+    Vodka,
+    /// vodka-continued (ClemEsBot1/vodka-continued on codefloe.com and gtahub.st): VODKA carried on by someone else. It
+    /// keeps VODKA's data folder and launcher settings (app.skuza.vodka), but its programs have names of their own
+    VodkaContinued,
+    /// LarpCity (larpcity/larp): like VODKA (VODKA uses LarpCity's save code), plus a "blobs" file per version
+    LarpCity,
+    /// MiniXS (Androtim/MiniXS): LarpCity's code, MiniXS.exe
+    MiniXs,
+    /// larp-amd (iceboerg00/larp-amd): a LarpCity fork for AMD cards
+    LarpAmd,
+    /// victory-bogdy (ByBogdy/victory-bogdy): a Victory fork; its PLAY_AMD launcher keeps its data in
+    /// %LOCALAPPDATA%\VIctoryBogdy\data
+    VictoryBogdy,
+    /// JustCity (JustNowaa/JustCity): a Darner build with a home of its own, %LOCALAPPDATA%\JustCity (DARNER_DATA_DIR,
+    /// DARNER_HOME, or the folder named in ev-klasoru.txt beside JustCity.exe)
+    JustCity,
+    /// VIctory-xmem (lobomfz/VIctory-xmem): a Victory fork with Victory's data folder
+    VictoryXmem,
+    /// Darner: Victory's sibling (DARNER_DATA_DIR, %LOCALAPPDATA%\darner\data)
+    Darner,
+    /// ReVIctory (ReTerryDavis/ReVIctory): a Victory fork with its own data folder,
+    /// %LOCALAPPDATA%\revictory\data (VICTORY_DATA_DIR). Its default profile keeps the saves in data\...\saves.
+    ReVictory,
+    /// ReVictory-RDNA3 (VGLALALA/ReVictory-RDNA3): LarpCity's code without the blobs file (like VODKA); its
+    /// launchers set LARP_DATA_DIR to the data folder in its own folder
+    ReVictoryRdna3,
+    /// kestrel-next (niansi12580/kestrel-next): larp-amd's save code; KN_DATA_DIR (its start script: the data
+    /// folder in its own folder), else %LOCALAPPDATA%\kestrel-next\data (or an older %LOCALAPPDATA%\larp\data).
+    /// Its Native engine (a Darner, the default since 0.40.0) keeps saves of its own in native\data in that folder
+    KestrelNext,
+    /// victory-rx580 (bymsec/victory-rx580): a victory-bogdy relative with Victory's data folder
+    VictoryRx580,
+    /// Leila (tshadofr/Leila): LarpCity's code renamed to leila; its launcher sets LEILA_DATA_DIR to
+    /// <install folder>\data (default %LOCALAPPDATA%\Leila, set in %APPDATA%\Leila\config.json)
+    Leila,
+    /// ReVive (VictoryX-dev/Revive, formerly VictoryX): Victory's save code; its launcher sets VICTORYX_DATA_DIR
+    /// to %LOCALAPPDATA%\VictoryX\game\data, or to game_data_dir in %LOCALAPPDATA%\VictoryX\launcher.toml
+    ReVive,
+    /// vodka-rdna (VGLALALA/vodka-rdna): VODKA for AMD cards, with VODKA's save code; its launcher keeps the data
+    /// folder in %APPDATA%\app.vglalala.vodka-rdna, or where its launcher-config.json says
+    VodkaRdna,
+    /// DarlingLucia (Praisser/DarlingLucia): MiniXS's save code; its launcher keeps the data folder in
+    /// %LOCALAPPDATA%\DarlingLucia, or where its launcher-settings.json says
+    DarlingLucia,
+    /// Gimmzy (GIMZZY larp): a LarpCity build given out privately; its V4 source has LarpCity's data folder and
+    /// VODKA's save layout (no "blobs" file)
+    Gimmzy,
+    /// Kelvaroq (fablinoo/kelvaroq): VODKA's save layout; its launcher keeps the data folder in
+    /// %LOCALAPPDATA%\Kelvaroq, or where its settings file says (a folder, or the player profile in use)
+    Kelvaroq,
+    /// yotikz (Kosko4578/yotikz): VODKA's save layout; its launcher keeps the data folder beside Yotikz.exe
+    Yotikz,
+    /// clancy-larp (ka1qux/clancy-larp, "Clancy"): VODKA's save layout with LarpCity's "blobs" file; its launcher
+    /// keeps the data folder beside Clancy Launcher.exe, or where launcher.ini says (data_dir)
+    ClancyLarp,
+    /// PengVIn (a native Linux build, on Radicle): the same saves in ~/.local/share/PengVIn/saves, or where its
+    /// config.toml says (paths.saves, also per profile)
+    PengVin,
+    /// larp-more-better (larp-more-better/larp-more-better): a LarpCity fork; its launcher keeps the data folder
+    /// beside larp-launcher.exe
+    LarpMoreBetter,
+    /// Palmline (DismalWraps/Palmline): a LarpCity fork with the "blobs" file and a data folder of its own,
+    /// %LOCALAPPDATA%\palmline\data
+    Palmline,
+    /// TEQUILA (neon-agi/tequila): VODKA's save layout; its launch.exe keeps the data folder in runner\data of its
+    /// install folder (C:\Games\TEQUILA by default), tequila.exe on its own in %LOCALAPPDATA%\tequila\data
+    Tequila,
+    /// Suspect (DKSus17/Suspect, "VIctory Suspect" before 3.0.0): VODKA's save layout; its launcher keeps everything in
+    /// %LOCALAPPDATA%\Suspect (VIctorySuspect before 3.0.0), and its two engines keep their saves apart there
+    Suspect,
+    /// coroq (on Radicle): VODKA's save layout; its launcher keeps the data folder in %LOCALAPPDATA%\Coroq, or
+    /// where its settings file says (a folder, or the player profile in use), like Kelvaroq's
+    Coroq,
+    /// vcrr (sh4rron/vcrr): VODKA's save layout; its launchers keep the data folder in the VCRR folder, or where
+    /// options.ini there says (data_dir)
+    Vcrr,
+    /// KytyPS5 (KytyPS5/KytyPS5 and its forks, like KytyPS5-Native): runs the PS5 build of the game and keeps the
+    /// PS5's save files, so it has a module of its own (kyty.rs)
+    Kyty,
+    /// Any other build with the same save files: the user picks its data folder, and the saves already in it
+    /// must read with this layout before anything is written
+    Other,
+}
+
+impl Emu {
+    /// Every emulator, in the order they are offered.
+    pub const ALL: [Emu; 32] = [
+        Emu::Victory,
+        Emu::Mandy,
+        Emu::Vodka,
+        Emu::VodkaContinued,
+        Emu::LarpCity,
+        Emu::MiniXs,
+        Emu::LarpAmd,
+        Emu::VictoryBogdy,
+        Emu::JustCity,
+        Emu::VictoryXmem,
+        Emu::Darner,
+        Emu::ReVictory,
+        Emu::ReVictoryRdna3,
+        Emu::KestrelNext,
+        Emu::VictoryRx580,
+        Emu::Leila,
+        Emu::ReVive,
+        Emu::VodkaRdna,
+        Emu::DarlingLucia,
+        Emu::Gimmzy,
+        Emu::Kelvaroq,
+        Emu::Yotikz,
+        Emu::ClancyLarp,
+        Emu::PengVin,
+        Emu::LarpMoreBetter,
+        Emu::Palmline,
+        Emu::Tequila,
+        Emu::Suspect,
+        Emu::Coroq,
+        Emu::Vcrr,
+        Emu::Kyty,
+        Emu::Other,
+    ];
+
+    /// A short lowercase name for settings and the command line (--from vodka, --to larpcity).
+    pub fn key(self) -> &'static str {
+        match self {
+            Emu::Victory => "victory",
+            Emu::Mandy => "mandy",
+            Emu::Vodka => "vodka",
+            Emu::VodkaContinued => "vodka-continued",
+            Emu::LarpCity => "larpcity",
+            Emu::MiniXs => "minixs",
+            Emu::LarpAmd => "larp-amd",
+            Emu::VictoryBogdy => "victory-bogdy",
+            Emu::JustCity => "justcity",
+            Emu::VictoryXmem => "victory-xmem",
+            Emu::Darner => "darner",
+            Emu::ReVictory => "revictory",
+            Emu::ReVictoryRdna3 => "revictory-rdna3",
+            Emu::KestrelNext => "kestrel-next",
+            Emu::VictoryRx580 => "victory-rx580",
+            Emu::Leila => "leila",
+            Emu::ReVive => "revive",
+            Emu::VodkaRdna => "vodka-rdna",
+            Emu::DarlingLucia => "darlinglucia",
+            Emu::Gimmzy => "gimmzy",
+            Emu::Kelvaroq => "kelvaroq",
+            Emu::Yotikz => "yotikz",
+            Emu::ClancyLarp => "clancy-larp",
+            Emu::PengVin => "pengvin",
+            Emu::LarpMoreBetter => "larp-more-better",
+            Emu::Palmline => "palmline",
+            Emu::Tequila => "tequila",
+            Emu::Suspect => "suspect",
+            Emu::Coroq => "coroq",
+            Emu::Vcrr => "vcrr",
+            Emu::Kyty => "kytyps5",
+            Emu::Other => "other",
+        }
+    }
+    /// The emulator for a key (also "larp" for LarpCity, "leonida" for Mandy, "bogdy", "xmem", "rdna3",
+    /// "kestrel", "rx580", "victoryx" for ReVive, "vodkardna", "vodkacontinued", "gimzzy" for Gimmzy, "clancy", "lmb").
+    pub fn from_key(k: &str) -> Option<Emu> {
+        let k = k.trim().trim_start_matches('-').to_lowercase();
+        let alias = match k.as_str() {
+            "larp" => Some(Emu::LarpCity),
+            "leonida" => Some(Emu::Mandy),
+            "bogdy" => Some(Emu::VictoryBogdy),
+            "xmem" | "vxmem" => Some(Emu::VictoryXmem),
+            "rdna3" => Some(Emu::ReVictoryRdna3),
+            "kestrel" => Some(Emu::KestrelNext),
+            "rx580" => Some(Emu::VictoryRx580),
+            "victoryx" => Some(Emu::ReVive),
+            "vodkardna" => Some(Emu::VodkaRdna),
+            "vodkacontinued" | "vodka-plus" => Some(Emu::VodkaContinued),
+            "gimzzy" => Some(Emu::Gimmzy),
+            "kyty" | "kytyps5-native" | "kytyplus" => Some(Emu::Kyty),
+            "clancy" | "clancylarp" => Some(Emu::ClancyLarp),
+            "lmb" | "larpmorebetter" => Some(Emu::LarpMoreBetter),
+            _ => None,
+        };
+        alias.or_else(|| Emu::ALL.into_iter().find(|e| e.key() == k))
+    }
+    /// The name as people write it (in messages).
+    pub fn display(self) -> &'static str {
+        match self {
+            Emu::Victory => "Victory",
+            Emu::Mandy => "Mandy",
+            Emu::Vodka => "VODKA",
+            Emu::VodkaContinued => "vodka-continued",
+            Emu::LarpCity => "LarpCity",
+            Emu::MiniXs => "MiniXS",
+            Emu::LarpAmd => "larp-amd",
+            Emu::VictoryBogdy => "victory-bogdy",
+            Emu::JustCity => "JustCity",
+            Emu::VictoryXmem => "VIctory-xmem",
+            Emu::Darner => "Darner",
+            Emu::ReVictory => "ReVIctory",
+            Emu::ReVictoryRdna3 => "ReVictory-RDNA3",
+            Emu::KestrelNext => "kestrel-next",
+            Emu::VictoryRx580 => "victory-rx580",
+            Emu::Leila => "Leila",
+            Emu::ReVive => "ReVive",
+            Emu::VodkaRdna => "vodka-rdna",
+            Emu::DarlingLucia => "DarlingLucia",
+            Emu::Gimmzy => "Gimmzy",
+            Emu::Kelvaroq => "Kelvaroq",
+            Emu::Yotikz => "yotikz",
+            Emu::ClancyLarp => "clancy-larp",
+            Emu::PengVin => "PengVIn",
+            Emu::LarpMoreBetter => "larp-more-better",
+            Emu::Palmline => "Palmline",
+            Emu::Tequila => "TEQUILA",
+            Emu::Suspect => "Suspect",
+            Emu::Coroq => "coroq",
+            Emu::Vcrr => "vcrr",
+            Emu::Kyty => "KytyPS5",
+            Emu::Other => "your emulator",
+        }
+    }
+    /// False for the two with a save import of their own (Victory's F1 > IMPORT SAVE, Mandy's Saves >
+    /// Restore), which get a zip. All others get the saves straight into their save folder, after a backup.
+    pub fn is_direct(self) -> bool {
+        !matches!(self, Emu::Victory | Emu::Mandy)
+    }
+    /// True when the saves written for it carry LarpCity's "blobs" file (the number of blobs, u32 LE).
+    pub fn writes_blobs(self) -> bool {
+        matches!(self, Emu::LarpCity | Emu::ClancyLarp | Emu::Palmline)
+    }
+    /// The programs that use its data folder (checked so saves are never written while one runs). The builds
+    /// that share a data folder are checked together.
+    pub fn exes(self) -> &'static [&'static str] {
+        match self {
+            // vodka-native.exe: vodka-continued's own renderer (Settings > Graphics > Renderer > Native)
+            Emu::Vodka | Emu::VodkaContinued | Emu::LarpCity | Emu::MiniXs | Emu::LarpAmd | Emu::ReVictoryRdna3 | Emu::VodkaRdna | Emu::Gimmzy => {
+                &["vodka.exe", "vodka-continued.exe", "vodka-native.exe", "larp.exe", "MiniXS.exe", "bandaid.exe", "ReVictory-RDNA3.exe"]
+            }
+            Emu::Victory | Emu::VictoryBogdy | Emu::VictoryXmem | Emu::VictoryRx580 | Emu::ReVictory => {
+                &["victory.exe", "victory-amd.exe"]
+            }
+            // kestrel-next may still use an older %LOCALAPPDATA%\larp\data, so the larp builds count too
+            Emu::KestrelNext => {
+                &["kestrel-next.exe", "Kestrel-Native.exe", "vodka.exe", "vodka-continued.exe", "vodka-native.exe", "larp.exe", "MiniXS.exe", "bandaid.exe", "ReVictory-RDNA3.exe"]
+            }
+            Emu::Leila => &["leila.exe"],
+            Emu::DarlingLucia => &["DarlingLucia.exe", "larp.exe"],
+            // the game runs in kelvaroq-engine.exe (Kelvaroq.exe is only the launcher)
+            Emu::Kelvaroq => &["kelvaroq-engine.exe"],
+            // the launcher is Yotikz.exe, the program the game runs in bin\yotikz.exe
+            Emu::Yotikz => &["yotikz.exe"],
+            // the launcher is "Clancy Launcher.exe"; the game runs in bin\clancy.exe, or in bin\native\clancy-game.exe
+            // with the Native engine (3.0.0), which has the same saves
+            Emu::ClancyLarp => &["clancy.exe", "clancy-game.exe"],
+            // a Linux program: it shows up as "pengvin" (its launcher window too)
+            Emu::PengVin => &["pengvin.exe"],
+            // the second one is for AMD's Zen 5 processors
+            Emu::LarpMoreBetter => &["larp.exe", "larp-znver5.exe"],
+            Emu::Palmline => &["palmline.exe"],
+            // launch.exe only starts runner\bin\tequila.exe, which the game runs in
+            Emu::Tequila => &["tequila.exe"],
+            // its two engines, Classic (with one for AMD's Zen 5 processors) and Native; "victory-..." before 3.0.0
+            Emu::Suspect => {
+                &["suspect-classic.exe", "suspect-classic-znver5.exe", "suspect-native.exe", "victory-suspect.exe", "victory-suspect-znver5.exe", "victory-suspect-native.exe"]
+            }
+            // the other ones are for AMD's Zen 4 and Zen 5 processors
+            Emu::Coroq => &["coroq-engine.exe", "coroq-engine-znver4.exe", "coroq-engine-znver5.exe"],
+            Emu::Vcrr => &["vcrr.exe"],
+            Emu::Kyty => &["kyty_emulator.exe"],
+            // the runtime was called victory.exe while the project was VictoryX (and in older source builds)
+            Emu::ReVive => &["revive-runtime.exe", "victory.exe"],
+            // JustCity.exe is darner.exe when built from source, and both follow DARNER_HOME / DARNER_DATA_DIR
+            Emu::JustCity | Emu::Darner => &["JustCity.exe", "darner.exe", "darner-3d-rtx-pareto-residency.exe"],
+            Emu::Mandy => &["leonida.exe"],
+            Emu::Other => &[],
+        }
+    }
+    /// Where its data folder usually is, for messages.
+    pub fn data_hint(self) -> &'static str {
+        if cfg!(unix) {
+            return match self {
+                Emu::Vodka | Emu::VodkaContinued => "usually ~/.local/share/vodka/data",
+                Emu::LarpCity => "usually ~/.local/share/larp/data",
+                Emu::VictoryXmem => "local/data in your VIctory-xmem folder",
+                Emu::Victory | Emu::VictoryRx580 | Emu::VictoryBogdy => "usually ~/.local/share/victory-proton/profiles/<profile>/data, or AppData/Local in its Wine folder",
+                Emu::ReVictoryRdna3 | Emu::KestrelNext | Emu::MiniXs | Emu::LarpAmd | Emu::Gimmzy | Emu::Yotikz | Emu::ClancyLarp | Emu::LarpMoreBetter => "the data folder next to its .exe, or AppData/Local in its Wine folder",
+                Emu::ReVictory | Emu::Leila | Emu::ReVive | Emu::Mandy | Emu::JustCity | Emu::Darner | Emu::DarlingLucia | Emu::Kelvaroq | Emu::Coroq => "usually AppData/Local in its Wine folder",
+                Emu::VodkaRdna => "usually AppData/Roaming in its Wine folder",
+                Emu::PengVin => "usually ~/.local/share/PengVIn/saves",
+                Emu::Palmline => "usually ~/.local/share/palmline/data",
+                Emu::Tequila => "runner/data in your TEQUILA folder, or AppData/Local in its Wine folder",
+                Emu::Suspect => "usually ~/.local/share/Suspect/data",
+                Emu::Vcrr => "usually ~/.local/share/vcrr/data",
+                Emu::Kyty => "the one with _SaveData in it, for KytyPS5-Native usually ~/.local/share/KytyPS5-Native/data",
+                Emu::Other => "the folder that holds 7952987A",
+            };
+        }
+        match self {
+            Emu::Victory | Emu::VictoryXmem | Emu::VictoryRx580 => "usually %LOCALAPPDATA%\\victory\\data",
+            Emu::ReVictory => "usually %LOCALAPPDATA%\\revictory\\data",
+            Emu::ReVictoryRdna3 => "the data folder in your ReVictory-RDNA3 folder, next to bin, or %LOCALAPPDATA%\\larp\\data",
+            Emu::KestrelNext => "native\\data in your kestrel-next folder, or the data folder there if you play Classic",
+            Emu::Leila => "the data folder in Leila's install folder, usually %LOCALAPPDATA%\\Leila\\data",
+            Emu::ReVive => "the Data folder in ReVive's launcher, usually %LOCALAPPDATA%\\VictoryX\\game\\data",
+            Emu::VictoryBogdy => "usually %LOCALAPPDATA%\\VIctoryBogdy\\data",
+            Emu::Mandy => "usually %LOCALAPPDATA%\\Leonida\\d3d12\\data",
+            Emu::Vodka | Emu::VodkaContinued => "the data folder in its launcher, usually %APPDATA%\\app.skuza.vodka\\data",
+            Emu::LarpCity => "the data folder in your Larp folder, next to series-s.cmd, or %LOCALAPPDATA%\\larp\\data",
+            Emu::VodkaRdna => "the data folder in vodka-rdna's launcher, usually %APPDATA%\\app.vglalala.vodka-rdna\\data",
+            Emu::DarlingLucia => "the saves folder in DarlingLucia's launcher, usually %LOCALAPPDATA%\\DarlingLucia\\data",
+            Emu::Kelvaroq => "the saves folder in Kelvaroq's launcher, usually %LOCALAPPDATA%\\Kelvaroq\\data",
+            Emu::Yotikz => "the data folder next to Yotikz.exe",
+            Emu::ClancyLarp => "the data folder next to Clancy Launcher.exe",
+            Emu::PengVin => "PengVIn runs on Linux: ~/.local/share/PengVIn/saves there",
+            Emu::LarpMoreBetter => "the data folder next to larp-launcher.exe",
+            Emu::Palmline => "usually %LOCALAPPDATA%\\palmline\\data",
+            Emu::Tequila => "runner\\data in your TEQUILA folder, usually C:\\Games\\TEQUILA\\runner\\data",
+            Emu::Suspect => "usually %LOCALAPPDATA%\\Suspect\\data, or Suspect\\native\\home\\data for Suspect Native",
+            Emu::Coroq => "the saves folder in coroq's launcher, usually %LOCALAPPDATA%\\Coroq\\data",
+            Emu::Vcrr => "the data folder in your VCRR folder, next to vcrr-launcher.exe",
+            Emu::Kyty => "the one with _SaveData in it, usually next to kyty_emulator.exe",
+            Emu::MiniXs | Emu::LarpAmd | Emu::Gimmzy => "the data folder next to its .exe, or %LOCALAPPDATA%\\larp\\data",
+            Emu::JustCity => "usually %LOCALAPPDATA%\\JustCity\\data",
+            Emu::Darner => "usually %LOCALAPPDATA%\\darner\\data",
+            Emu::Other => "the folder that holds 7952987A",
+        }
+    }
+    /// The data folders (the ones holding 7952987A) to look in, in order.
+    pub fn data_dirs(self) -> Vec<PathBuf> {
+        match self {
+            Emu::VictoryXmem => linux_xmem_dirs().into_iter().chain(victory_data_dirs()).collect(),
+            Emu::VictoryRx580 => linux_profile_dirs("simo").into_iter().chain(victory_data_dirs()).collect(),
+            Emu::Victory => victory_data_dirs(),
+            Emu::ReVictory => env_dir("VICTORY_DATA_DIR").into_iter().chain(local(&["revictory", "data"])).collect(),
+            Emu::ReVictoryRdna3 => larp_data_dirs(&["ReVictory-RDNA3"]),
+            Emu::KestrelNext => {
+                // like kestrel-next itself: the older %LOCALAPPDATA%\larp\data only while its own folder isn't there
+                let mut v: Vec<PathBuf> = env_dir("KN_DATA_DIR").into_iter().collect();
+                v.extend(kestrel_folders(&unzip_parents()));
+                for l in places::app_data().into_iter().filter_map(|a| a.local) {
+                    let own = l.join("kestrel-next").join("data");
+                    let legacy = (!own.exists()).then(|| l.join("larp").join("data"));
+                    v.push(own);
+                    v.extend(legacy);
+                }
+                v
+            }
+            Emu::Leila => leila_data_dirs(),
+            Emu::ReVive => revive_data_dirs(),
+            Emu::VodkaRdna => vodka_rdna_data_dirs(),
+            Emu::DarlingLucia => darlinglucia_data_dirs(),
+            Emu::Kelvaroq => kelvaroq_data_dirs(),
+            Emu::Yotikz => yotikz_data_dirs(),
+            Emu::ClancyLarp => clancy_data_dirs(),
+            Emu::PengVin => pengvin_data_dirs(),
+            Emu::LarpMoreBetter => env_dir("LARP_DATA_DIR").into_iter().chain(folders_called("larpmorebetter", &unzip_parents())).collect(),
+            Emu::Palmline => palmline_data_dirs(),
+            Emu::Tequila => tequila_data_dirs(),
+            Emu::Suspect => suspect_data_dirs(),
+            Emu::Coroq => coroq_data_dirs(),
+            Emu::Vcrr => vcrr_data_dirs(),
+            Emu::Kyty => crate::kyty::data_dirs(),
+            Emu::Gimmzy => larp_data_dirs(&["Gimmzy", "GIMZZY", "GimmzyLARP", "GIMZZY LARP"]),
+            Emu::VictoryBogdy => {
+                let mut v = local(&["VIctoryBogdy", "data"]);
+                v.extend(victory_data_dirs());
+                v
+            }
+            Emu::Mandy => env_dir("LEONIDA_DATA_DIR").into_iter().chain(local(&["Leonida", "d3d12", "data"])).collect(),
+            Emu::Vodka => vodka_data_dirs(),
+            Emu::VodkaContinued => vodka_continued_data_dirs(),
+            Emu::LarpCity => larp_data_dirs(&["Larp", "LarpCity"]),
+            Emu::MiniXs => larp_data_dirs(&["MiniXS"]),
+            Emu::LarpAmd => larp_data_dirs(&["larp-amd"]),
+            Emu::JustCity | Emu::Darner => {
+                let mut v: Vec<PathBuf> = env_dir("DARNER_DATA_DIR").into_iter().collect();
+                v.extend(env_dir("DARNER_HOME").map(|h| h.join("data")));
+                v.extend(local(&[if self == Emu::JustCity { "JustCity" } else { "darner" }, "data"]));
+                v
+            }
+            Emu::Other => Vec::new(),
+        }
+    }
+    /// The emulator's GTA VI save folder on this PC (…\saves\<user>\<scid>), or None.
+    pub fn save_folder(self) -> Option<PathBuf> {
+        if self == Emu::Kyty {
+            return self.data_dirs().iter().find_map(|d| crate::kyty::title_folder(d));
+        }
+        saves_in(self.data_dirs())
+    }
+    /// True for a path in Darner's own default data folder, %LOCALAPPDATA%\darner\data.
+    pub fn in_darner_default(path: &Path) -> bool {
+        local(&["darner", "data"]).iter().any(|d| path.starts_with(d))
+    }
+    /// The data folder on this PC that already has GTA VI's title folder (7952987A) in it, or None.
+    pub fn data_folder(self) -> Option<PathBuf> {
+        if self == Emu::Kyty {
+            return self.data_dirs().into_iter().find(|d| crate::kyty::title_folder(d).is_some());
+        }
+        self.data_dirs().into_iter().find(|d| d.join(TITLE_ID).is_dir())
+    }
+}
+
+/// %LOCALAPPDATA%\<parts...> (on Linux: in every Wine folder that has an AppData)
+fn local(parts: &[&str]) -> Vec<PathBuf> {
+    places::app_data().into_iter().filter_map(|a| a.local).map(|l| parts.iter().fold(l, |p, s| p.join(s))).collect()
+}
+
+/// Linux: ~/.local/share/<parts...>, where the emulators' own Linux scripts keep their saves.
+fn linux_data(parts: &[&str]) -> Option<PathBuf> {
+    places::data_home().filter(|_| cfg!(unix)).map(|d| parts.iter().fold(d, |p, s| p.join(s)))
+}
+
+/// Linux: the saves of victory-proton's profiles (a profile is one Victory build), the one called `first` first.
+fn linux_profile_dirs(first: &str) -> Vec<PathBuf> {
+    let Some(p) = linux_data(&["victory-proton", "profiles"]) else { return Vec::new() };
+    let mut names: Vec<String> = std::fs::read_dir(&p).map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
+    names.sort_by_key(|n| (n != first, n.clone()));
+    names.into_iter().map(|n| p.join(n).join("data")).collect()
+}
+
+/// Linux: VIctory-xmem keeps its saves in local/data of the folder it was installed to.
+fn linux_xmem_dirs() -> Vec<PathBuf> {
+    if cfg!(unix) { home_places().into_iter().map(|p| p.join("VIctory-xmem").join("local").join("data")).collect() } else { Vec::new() }
+}
+
+/// The folders in the home folder where people unzip things.
+fn home_places() -> Vec<PathBuf> {
+    let Some(u) = places::home() else { return Vec::new() };
+    let mut v: Vec<PathBuf> = ["Desktop", "Downloads", "Documents", "Games"].iter().map(|s| u.join(s)).collect();
+    if cfg!(unix) {
+        v.extend(places::user_folder("Downloads"));
+        v.push(u);
+    }
+    v
+}
+
+/// Victory's data folders, like in Victory itself: a set VICTORY_DATA_DIR, VICTORY_HOME\data, then the
+/// default %LOCALAPPDATA%\victory\data.
+pub fn victory_data_dirs() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = env_dir("VICTORY_DATA_DIR").into_iter().collect();
+    v.extend(env_dir("VICTORY_HOME").map(|h| h.join("data")));
+    v.extend(linux_profile_dirs("victory"));
+    v.extend(local(&["victory", "data"]));
+    v
+}
+
+/// The data folders of LarpCity's code (LarpCity, MiniXS, larp-amd), in order: a set LARP_DATA_DIR, the
+/// default %LOCALAPPDATA%\larp\data, then "<folder>\data" for the packaged builds in the usual places people
+/// unzip them (Desktop, Downloads, Documents, Games, C:\Games, the drive roots).
+pub fn larp_data_dirs(folders: &[&str]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = env_dir("LARP_DATA_DIR").into_iter().collect();
+    out.extend(env_dir("LARP_HOME").filter(|_| cfg!(unix)).map(|h| h.join("data")));
+    out.extend(linux_data(&["larp", "data"]));
+    out.extend(local(&["larp", "data"]));
+    out.extend(unzip_places(folders));
+    out
+}
+
+/// The usual places people unzip things.
+pub(crate) fn unzip_parents() -> Vec<PathBuf> {
+    let mut places = home_places();
+    if !cfg!(unix) {
+        places.extend(["C:\\Games", "D:\\Games", "E:\\Games", "C:\\", "D:\\", "E:\\"].map(PathBuf::from));
+    }
+    places
+}
+
+/// "<folder>\data" for a packaged build unzipped in the usual places (Desktop, Downloads, Documents, Games,
+/// C:\Games, the drive roots).
+fn unzip_places(folders: &[&str]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for p in unzip_parents() {
+        for f in folders {
+            out.push(p.join(f).join("data"));
+        }
+    }
+    out
+}
+
+/// Leila's data folders: a set LEILA_DATA_DIR, the launcher's "<install folder>\data" (install_dir in
+/// %APPDATA%\Leila\config.json), then its default %LOCALAPPDATA%\Leila\data.
+pub fn leila_data_dirs() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = env_dir("LEILA_DATA_DIR").into_iter().collect();
+    for a in places::app_data() {
+        let Some(text) = a.roaming.as_ref().and_then(|r| std::fs::read_to_string(r.join("Leila").join("config.json")).ok()) else { continue };
+        let install = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| v.get("install_dir").and_then(|d| d.as_str()).map(PathBuf::from));
+        out.extend(install.filter(|d| !d.as_os_str().is_empty()).map(|d| a.real(&d).join("data")));
+    }
+    out.extend(local(&["Leila", "data"]));
+    out
+}
+
+/// ReVive's data folders: a set VICTORYX_DATA_DIR, then the one its launcher uses: the folder chosen there
+/// (game_data_dir in launcher.toml; then only that one, since ReVive no longer reads the default), or
+/// %LOCALAPPDATA%\VictoryX\game\data. Until the launcher has renamed it, "game" is still called "larp".
+/// Last, the runtime's own default when it is started without the launcher, %LOCALAPPDATA%\VictoryX\data.
+pub fn revive_data_dirs() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = env_dir("VICTORYX_DATA_DIR").into_iter().collect();
+    for a in places::app_data() {
+        let Some(x) = a.local.as_ref().map(|l| l.join("VictoryX")) else { continue };
+        let chosen = std::fs::read_to_string(x.join("launcher.toml")).ok().and_then(|t| toml_path(&t, "game_data_dir"));
+        if let Some(d) = chosen {
+            out.push(a.real(&d));
+            continue;
+        }
+        out.push(x.join("game").join("data"));
+        if !x.join("game").exists() {
+            out.push(x.join("larp").join("data"));
+        }
+        out.push(x.join("data"));
+    }
+    out
+}
+
+/// A path in a launcher's JSON settings (the keys lead to it), or None when it isn't set.
+fn json_path(text: &str, keys: &[&str]) -> Option<PathBuf> {
+    let v: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    let s = keys.iter().try_fold(&v, |v, k| v.get(k))?.as_str()?.trim();
+    (!s.is_empty()).then(|| PathBuf::from(s))
+}
+
+/// vodka-rdna's data folders: a set LARP_DATA_DIR, then what its launcher uses: the folder named in its
+/// launcher-config.json (then only that one), or the data folder beside that file. The file is in
+/// %APPDATA%\app.vglalala.vodka-rdna, or beside vodka.exe in a portable copy. It never uses LarpCity's folder.
+pub fn vodka_rdna_data_dirs() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = env_dir("LARP_DATA_DIR").into_iter().collect();
+    let portable = unzip_places(&["vodka-rdna", "vodka-rdna-win64"]);
+    for data in &portable {
+        // (on Linux the path is one inside some Wine folder, so only the folder beside the file is looked in)
+        let chosen = data.parent().and_then(launcher_config_dir);
+        out.push(chosen.filter(|_| !cfg!(unix)).unwrap_or_else(|| data.clone()));
+    }
+    for a in places::app_data() {
+        let Some(base) = a.roaming.as_ref().map(|r| r.join("app.vglalala.vodka-rdna")) else { continue };
+        let chosen = launcher_config_dir(&base);
+        out.push(chosen.map(|d| a.real(&d)).unwrap_or_else(|| base.join("data")));
+    }
+    out
+}
+
+/// DarlingLucia's data folders: a set LARP_DATA_DIR, then what its launcher uses: savesDir in
+/// launcher-settings.json, or "data" in its dataDir, or %LOCALAPPDATA%\DarlingLucia\data. Last, the data folder
+/// of a portable copy. It keeps its saves apart from LarpCity's, so LarpCity's folder is not looked in.
+pub fn darlinglucia_data_dirs() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = env_dir("LARP_DATA_DIR").into_iter().collect();
+    for a in places::app_data() {
+        let Some(base) = a.local.as_ref().map(|l| l.join("DarlingLucia")) else { continue };
+        let set = std::fs::read_to_string(base.join("launcher-settings.json")).unwrap_or_default();
+        out.push(match (json_path(&set, &["savesDir"]), json_path(&set, &["dataDir"])) {
+            (Some(saves), _) => a.real(&saves),
+            (None, Some(data)) => a.real(&data).join("data"),
+            (None, None) => base.join("data"),
+        });
+    }
+    out.extend(unzip_places(&["DarlingLucia"]));
+    out
+}
+
+/// Kelvaroq's data folders: a set KELVAROQ_DATA_DIR, then the one its launcher uses (its settings file is
+/// %APPDATA%\Kelvaroq\settings), or the default, %LOCALAPPDATA%\Kelvaroq\data.
+pub fn kelvaroq_data_dirs() -> Vec<PathBuf> {
+    env_dir("KELVAROQ_DATA_DIR").into_iter().chain(chosen_in_settings("Kelvaroq")).collect()
+}
+
+/// coroq's data folders: a set COROQ_DATA_DIR, then the one its launcher uses (its settings file is
+/// %APPDATA%\Coroq\settings, written like Kelvaroq's), or the default, %LOCALAPPDATA%\Coroq\data.
+pub fn coroq_data_dirs() -> Vec<PathBuf> {
+    env_dir("COROQ_DATA_DIR").into_iter().chain(chosen_in_settings("Coroq")).collect()
+}
+
+/// The data folder in %APPDATA%\<name>\settings, or %LOCALAPPDATA%\<name>\data when none is chosen there.
+fn chosen_in_settings(name: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for a in places::app_data() {
+        let set = a.roaming.as_ref().and_then(|r| std::fs::read_to_string(r.join(name).join("settings")).ok());
+        let chosen = set.and_then(|t| kelvaroq_chosen(&t)).map(|d| a.real(&d));
+        out.extend(chosen.or_else(|| a.local.as_ref().map(|l| l.join(name).join("data"))));
+    }
+    out
+}
+
+/// The data folder in Kelvaroq's (and coroq's) settings: that of the player profile in use, else "data".
+fn kelvaroq_chosen(text: &str) -> Option<PathBuf> {
+    let v: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    let path = |v: &serde_json::Value, k: &str| v.get(k)?.as_str().map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from);
+    let profile = v.get("profile").and_then(|p| p.as_str()).and_then(|id| {
+        v.get("profiles")?.as_array()?.iter().find(|p| p.get("id").and_then(|i| i.as_str()) == Some(id)).and_then(|p| path(p, "folder"))
+    });
+    profile.map(|f| f.join("data")).or_else(|| path(&v, "data"))
+}
+
+/// yotikz's data folders: a set YOTIKZ_DATA_DIR, then the data folder beside Yotikz.exe, where its launcher
+/// keeps it. Every version unzips to a folder of its own (yotikz-v2.13-windows-x64), so each "yotikz..." folder
+/// in the usual places is looked in, the one saved in last first. Last, the program's own default.
+pub fn yotikz_data_dirs() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = env_dir("YOTIKZ_DATA_DIR").into_iter().collect();
+    out.extend(folders_called("yotikz", &unzip_parents()));
+    out.extend(local(&["yotikz", "data"]));
+    out
+}
+
+/// The data folders of the folders in these places whose name starts with `start` (small letters; "-", "_" and
+/// spaces don't count: "larp-more-better-v0.6.3" and "LarpMoreBetter-0.7.0" are both larpmorebetter), the one
+/// saved in last first.
+fn folders_called(start: &str, parents: &[PathBuf]) -> Vec<PathBuf> {
+    folders_called_with(start, parents, &["data"])
+}
+
+/// Like [`folders_called`], with the data folder at `inside` (["runner", "data"] for TEQUILA).
+pub(crate) fn folders_called_with(start: &str, parents: &[PathBuf], inside: &[&str]) -> Vec<PathBuf> {
+    let mut found: Vec<(Option<std::time::SystemTime>, PathBuf)> = Vec::new();
+    for e in parents.iter().filter_map(|p| std::fs::read_dir(p).ok()).flatten().flatten() {
+        let data = inside.iter().fold(e.path(), |p, s| p.join(s));
+        let name = e.file_name().to_string_lossy().to_lowercase().replace(['-', '_', ' '], "");
+        if name.starts_with(start) && data.is_dir() && !found.iter().any(|(_, d)| *d == data) {
+            found.push((last_saved(&data), data));
+        }
+    }
+    found.sort_by_key(|f| std::cmp::Reverse(f.0));
+    found.into_iter().map(|(_, d)| d).collect()
+}
+
+/// The data folders in the "kestrel-next..." folders in these places, the one saved in last first. Since 0.40.0 the
+/// Native engine, its VR and Classic each have their own; Native's start as a copy of Classic's, once.
+fn kestrel_folders(parents: &[PathBuf]) -> Vec<PathBuf> {
+    let each: [&[&str]; 3] = [&["native", "data"], &["native", "vr-data"], &["data"]];
+    let mut found: Vec<PathBuf> = each.iter().flat_map(|inside| folders_called_with("kestrelnext", parents, inside)).collect();
+    found.sort_by_cached_key(|d| std::cmp::Reverse(last_saved(d)));
+    found
+}
+
+/// clancy-larp's data folders: a set CLANCY_DATA_DIR, then the one its launcher uses: the data folder beside
+/// Clancy Launcher.exe, or the one chosen there (data_dir in launcher.ini). Its zip has no folder inside, so each
+/// "clancy..." folder in the usual places is looked in, the one saved in last first. Last, clancy.exe's own
+/// default when it is started without the launcher, %LOCALAPPDATA%\clancy\data.
+pub fn clancy_data_dirs() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = env_dir("CLANCY_DATA_DIR").into_iter().collect();
+    out.extend(clancy_folders(&unzip_parents()));
+    out.extend(local(&["clancy", "data"]));
+    out
+}
+
+/// The data folders of the Clancy folders ("clancy..." with its launcher or bin\clancy.exe in it) in these
+/// places, the one saved in last first.
+fn clancy_folders(parents: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found: Vec<(Option<std::time::SystemTime>, PathBuf)> = Vec::new();
+    for e in parents.iter().filter_map(|p| std::fs::read_dir(p).ok()).flatten().flatten() {
+        let dir = e.path();
+        let ours = dir.join("Clancy Launcher.exe").is_file() || dir.join("bin").join("clancy.exe").is_file() || dir.join("data").is_dir();
+        if !e.file_name().to_string_lossy().to_lowercase().starts_with("clancy") || !ours {
+            continue;
+        }
+        let ini = std::fs::read_to_string(dir.join("launcher.ini")).unwrap_or_default();
+        let data = clancy_chosen(&ini).unwrap_or_else(|| dir.join("data"));
+        if !found.iter().any(|(_, d)| *d == data) {
+            found.push((last_saved(&data), data));
+        }
+    }
+    found.sort_by_key(|f| std::cmp::Reverse(f.0));
+    found.into_iter().map(|(_, d)| d).collect()
+}
+
+/// The data folder chosen in Clancy's launcher.ini (a line "data_dir = D:\x"), or None when it isn't set.
+fn clancy_chosen(ini: &str) -> Option<PathBuf> {
+    ini.lines().map(|l| l.trim_start_matches('\u{feff}')).find_map(|l| {
+        let (k, v) = l.split_once('=')?;
+        (k.trim() == "data_dir" && !v.trim().is_empty()).then(|| PathBuf::from(v.trim()))
+    })
+}
+
+/// TEQUILA's data folders: a set TEQUILA_DATA_DIR, then runner\data in each "tequila..." folder in the usual
+/// places (its installer's default is C:\Games\TEQUILA, its portable zip is TEQUILA-v<version>-portable-...), the
+/// one saved in last first. Last, tequila.exe's own default when started without launch.exe,
+/// %LOCALAPPDATA%\tequila\data.
+pub fn tequila_data_dirs() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = env_dir("TEQUILA_DATA_DIR").into_iter().collect();
+    out.extend(folders_called_with("tequila", &unzip_parents(), &["runner", "data"]));
+    out.extend(local(&["tequila", "data"]));
+    out
+}
+
+/// Suspect's data folders: a set SUSPECT_DATA_DIR, then those of its two engines in its launcher's folder: a set
+/// SUSPECT_HOME (VICTORY_SUSPECT_HOME before 3.0.0), or the one in %LOCALAPPDATA% (on Linux ~/.local/share).
+pub fn suspect_data_dirs() -> Vec<PathBuf> {
+    let mut homes: Vec<PathBuf> = env_dir("SUSPECT_HOME").or_else(|| env_dir("VICTORY_SUSPECT_HOME")).into_iter().collect();
+    if let Some(d) = places::data_home().filter(|_| cfg!(unix)) {
+        homes.extend(suspect_homes(&d, Path::to_path_buf));
+    }
+    for a in places::app_data() {
+        if let Some(l) = &a.local {
+            homes.extend(suspect_homes(l, |p| a.real(p)));
+        }
+    }
+    env_dir("SUSPECT_DATA_DIR").into_iter().chain(homes.iter().flat_map(|h| suspect_engines(h))).collect()
+}
+
+/// The folders Suspect's launcher may use in %LOCALAPPDATA%, the likeliest first: the one the player chose (its path
+/// is in Suspect\home.txt), then "Suspect" and "VIctorySuspect", its name before 3.0.0. The launcher renames the old
+/// one, but not always: it stays in use while a game was played in it and no 3.x launcher has taken "Suspect".
+fn suspect_homes(base: &Path, real: impl Fn(&Path) -> PathBuf) -> Vec<PathBuf> {
+    let (new, old) = (base.join("Suspect"), base.join("VIctorySuspect"));
+    let note = std::fs::read_to_string(new.join("home.txt")).unwrap_or_default();
+    let note = note.trim_start_matches('\u{feff}').trim();
+    let mut out: Vec<PathBuf> = (!note.is_empty()).then(|| real(Path::new(note))).filter(|d| d.is_dir()).into_iter().collect();
+    let old_in_use = old.join("data").join(TITLE_ID).is_dir() && !new.join("launcher").join("home.lock").is_file();
+    out.extend(if old_in_use { [old, new] } else { [new, old] });
+    out
+}
+
+/// The data folders of Suspect's engines in its launcher's folder, the one chosen there first ("engine" in its
+/// config.json): Classic's is "data", Native's (a Darner) "native\home\data".
+fn suspect_engines(home: &Path) -> [PathBuf; 2] {
+    let (classic, native) = (home.join("data"), home.join("native").join("home").join("data"));
+    let set = std::fs::read_to_string(home.join("launcher").join("config.json")).unwrap_or_default();
+    let set: serde_json::Value = serde_json::from_str(set.trim_start_matches('\u{feff}')).unwrap_or_default();
+    if set["engine"] == "native" { [native, classic] } else { [classic, native] }
+}
+
+/// vcrr's data folders: a set VCRR_DATA_DIR, then (Linux) its own script's ~/.local/share/vcrr/data, then the one
+/// its launchers use: the data folder in the VCRR folder, or the one chosen in options.ini there. Each "vcrr..."
+/// folder in the usual places is looked in, the one saved in last first. Last, vcrr.exe's own default when it is
+/// started without a launcher, %LOCALAPPDATA%\vcrr\data.
+pub fn vcrr_data_dirs() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = env_dir("VCRR_DATA_DIR").into_iter().collect();
+    out.extend(env_dir("VCRR_HOME").filter(|_| cfg!(unix)).map(|h| h.join("data")));
+    out.extend(linux_data(&["vcrr", "data"]));
+    out.extend(vcrr_folders(&unzip_parents()));
+    out.extend(local(&["vcrr", "data"]));
+    out
+}
+
+/// The data folders of the VCRR folders ("vcrr..." with its launcher or bin\vcrr.exe in it, or one folder deeper,
+/// where "Extract all" puts it) in these places, the one saved in last first.
+fn vcrr_folders(parents: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found: Vec<(Option<std::time::SystemTime>, PathBuf)> = Vec::new();
+    for e in parents.iter().filter_map(|p| std::fs::read_dir(p).ok()).flatten().flatten() {
+        if !e.file_name().to_string_lossy().to_lowercase().starts_with("vcrr") {
+            continue;
+        }
+        for dir in [e.path(), e.path().join("VCRR")] {
+            if !dir.join("vcrr-launcher.exe").is_file() && !dir.join("bin").join("vcrr.exe").is_file() {
+                continue;
+            }
+            let ini = std::fs::read(dir.join("options.ini")).unwrap_or_default();
+            let data = vcrr_chosen(&String::from_utf8_lossy(&ini), &dir);
+            if !found.iter().any(|(_, d)| *d == data) {
+                found.push((last_saved(&data), data));
+            }
+        }
+    }
+    found.sort_by_key(|f| std::cmp::Reverse(f.0));
+    found.into_iter().map(|(_, d)| d).collect()
+}
+
+/// The data folder vcrr's launchers use for this options.ini: the last "data_dir = ..." in it (from the VCRR folder
+/// when it isn't a whole path), or "data" in the VCRR folder when it isn't set or is "default".
+fn vcrr_chosen(ini: &str, dir: &Path) -> PathBuf {
+    let set = ini.trim_start_matches('\u{feff}').lines().filter_map(|l| {
+        let (k, v) = l.split_once('=')?;
+        k.trim().eq_ignore_ascii_case("data_dir").then(|| v.trim().trim_matches('"'))
+    });
+    match set.last() {
+        None | Some("" | "default") => dir.join("data"),
+        // (join keeps a whole path as it is)
+        Some(d) => dir.join(d),
+    }
+}
+
+/// Palmline's data folders: a set PALMLINE_DATA_DIR, then (Linux) its own script's ~/.local/share/palmline/data,
+/// then the save chosen in its launcher (%LOCALAPPDATA%\Palmline-Launcher\saves\<name>), or palmline.exe's own
+/// default, %LOCALAPPDATA%\palmline\data. Last, a data folder beside palmline.exe, for those who keep it there.
+pub fn palmline_data_dirs() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = env_dir("PALMLINE_DATA_DIR").into_iter().collect();
+    out.extend(env_dir("PALMLINE_HOME").filter(|_| cfg!(unix)).map(|h| h.join("data")));
+    out.extend(linux_data(&["palmline", "data"]));
+    for l in places::app_data().into_iter().filter_map(|a| a.local) {
+        let launcher = l.join("Palmline-Launcher");
+        let chosen = std::fs::read_to_string(launcher.join("launcher.json")).ok().and_then(|t| json_path(&t, &["save"]));
+        // (a name, never a path)
+        let chosen = chosen.filter(|n| n.components().count() == 1 && n.file_name().is_some());
+        out.push(chosen.map_or_else(|| l.join("palmline").join("data"), |n| launcher.join("saves").join(n)));
+    }
+    out.extend(folders_called("palmline", &unzip_parents()));
+    out
+}
+
+/// PengVIn's data folders (it calls them "saves"; 7952987A is right in them): the ones named in its config.toml
+/// (paths.saves, for everybody and per profile) or its default, ~/.local/share/PengVIn/saves. With more than one
+/// profile, the one saved in last comes first.
+pub fn pengvin_data_dirs() -> Vec<PathBuf> {
+    if !cfg!(unix) {
+        return Vec::new();
+    }
+    let (Some(home), Some(data)) = (places::home(), places::data_home()) else { return Vec::new() };
+    let config = env_dir("XDG_CONFIG_HOME").filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".config"));
+    let text = std::fs::read_to_string(config.join("PengVIn").join("config.toml")).unwrap_or_default();
+    let mut out = pengvin_chosen(&text, &home, &data.join("PengVIn").join("saves"));
+    out.sort_by_key(|d| std::cmp::Reverse(last_saved(d)));
+    out
+}
+
+/// The save folders in PengVIn's config.toml, the main one (or the default) first.
+fn pengvin_chosen(text: &str, home: &Path, default: &Path) -> Vec<PathBuf> {
+    let (mut main, mut more, mut section) = (default.to_path_buf(), Vec::new(), String::new());
+    for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
+        if let Some(s) = line.strip_prefix('[') {
+            section = s.split(']').next().unwrap_or_default().trim().to_string();
+            continue;
+        }
+        // "saves = ..." in [paths] or [profile.x.paths], or "paths.saves = ..." one level up
+        let of_profile = section.starts_with("profile.");
+        let found = match section.as_str() {
+            "paths" => toml_path(line, "saves"),
+            s if of_profile && s.ends_with(".paths") => toml_path(line, "saves"),
+            s if s.is_empty() || of_profile => toml_path(line, "paths.saves"),
+            _ => None,
+        };
+        let Some(p) = found else { continue };
+        let p = p.strip_prefix("~").map(|r| home.join(r)).unwrap_or(p);
+        if of_profile { more.push(p) } else { main = p }
+    }
+    let mut out = vec![main];
+    for p in more {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// When a game was last saved in this data folder (each save makes a new version folder in its container).
+fn last_saved(data: &Path) -> Option<std::time::SystemTime> {
+    let saves = data.join(TITLE_ID).join("saves").join(VICTORY_USER).join(VICTORY_SCID);
+    std::fs::read_dir(saves).ok()?.flatten().filter_map(|e| e.metadata().ok()?.modified().ok()).max()
+}
+
+/// A path set at the top level of a TOML file (key = 'C:\x' or key = "C:\\x"), or None.
+fn toml_path(text: &str, key: &str) -> Option<PathBuf> {
+    for line in text.trim_start_matches('\u{feff}').lines().map(str::trim).take_while(|l| !l.starts_with('[')) {
+        let Some(v) = line.strip_prefix(key).and_then(|r| r.trim_start().strip_prefix('=')) else { continue };
+        let v = v.trim_start();
+        let s = match v.strip_prefix('\'') {
+            Some(literal) => literal.split_once('\'')?.0.to_string(),
+            // a basic string: the escapes a path needs are JSON's too; anything after it is a comment
+            None => serde_json::Deserializer::from_str(v).into_iter::<String>().next()?.ok()?,
+        };
+        return Some(s).filter(|s| !s.trim().is_empty()).map(PathBuf::from);
+    }
+    None
+}
+
+/// The first GTA VI save folder (…\saves\<user>\<scid>) under these data folders, or None.
+fn saves_in(dirs: Vec<PathBuf>) -> Option<PathBuf> {
+    dirs.into_iter()
+        .map(|b| b.join(TITLE_ID).join("saves").join(VICTORY_USER).join(VICTORY_SCID))
+        .find(|f| f.is_dir())
+}
+
+/// VODKA's data folders to look in, in order: a set LARP_DATA_DIR, the folder chosen in its launcher
+/// (%APPDATA%\app.skuza.vodka\launcher-config.json, then only that one), the launcher's default
+/// %APPDATA%\app.skuza.vodka\data, then vodka.exe's own default %LOCALAPPDATA%\larp\data.
+pub fn vodka_data_dirs() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = env_dir("LARP_DATA_DIR").into_iter().collect();
+    out.extend(linux_data(&["vodka", "data"]));
+    for a in places::app_data() {
+        let base = a.roaming.as_ref().map(|r| r.join("app.skuza.vodka"));
+        if let Some(d) = base.as_ref().and_then(|b| launcher_config_dir(b)) {
+            out.push(a.real(&d));
+            continue;
+        }
+        out.extend(base.map(|b| b.join("data")));
+        out.extend(a.local.map(|l| l.join("larp").join("data")));
+    }
+    out
+}
+
+/// vodka-continued's data folders: a set LARP_DATA_DIR, then those of its portable copies in the usual places,
+/// then VODKA's, because it uses VODKA's launcher settings and data folder.
+pub fn vodka_continued_data_dirs() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = env_dir("LARP_DATA_DIR").into_iter().collect();
+    out.extend(vodka_continued_portable(&unzip_parents()));
+    out.extend(vodka_data_dirs());
+    out
+}
+
+/// The data folders of the portable copies of vodka-continued in these places, the one saved in last first: folders
+/// called "vodka-continued..." with launcher-config.json or vodka-portable.txt in them. Without one of those, its
+/// launcher uses the settings in %APPDATA%, also for a "data" folder beside it.
+fn vodka_continued_portable(parents: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found: Vec<(Option<std::time::SystemTime>, PathBuf)> = Vec::new();
+    for e in parents.iter().filter_map(|p| std::fs::read_dir(p).ok()).flatten().flatten() {
+        let dir = e.path();
+        let name = e.file_name().to_string_lossy().to_lowercase().replace(['-', '_', ' '], "");
+        let portable = dir.join("launcher-config.json").is_file() || dir.join("vodka-portable.txt").is_file();
+        if !name.starts_with("vodkacontinued") || !portable {
+            continue;
+        }
+        // (on Linux the path in it is one inside some Wine folder)
+        let data = launcher_config_dir(&dir).filter(|_| !cfg!(unix)).unwrap_or_else(|| dir.join("data"));
+        if !found.iter().any(|(_, d)| *d == data) {
+            found.push((last_saved(&data), data));
+        }
+    }
+    found.sort_by_key(|f| std::cmp::Reverse(f.0));
+    found.into_iter().map(|(_, d)| d).collect()
+}
+
+/// The data folder named in VODKA's launcher-config.json in this folder (paths.dataDir), or None.
+fn launcher_config_dir(base: &Path) -> Option<PathBuf> {
+    std::fs::read_to_string(base.join("launcher-config.json")).ok().and_then(|t| json_path(&t, &["paths", "dataDir"]))
+}
+
+/// VODKA's GTA VI save folder on this PC (…\saves\<user>\<scid>), or None.
+pub fn vodka_save_folder() -> Option<PathBuf> {
+    Emu::Vodka.save_folder()
+}
+
+/// Mandy's GTA VI save folder on this PC, or None (LEONIDA_DATA_DIR, else %LOCALAPPDATA%\Leonida\d3d12\data).
+pub fn mandy_save_folder() -> Option<PathBuf> {
+    Emu::Mandy.save_folder()
+}
+
+/// The container folder (…\saves\<user>\<scid>) inside a chosen folder: the folder itself, or its saves
+/// folder somewhere below (Victory's or Mandy's data folder, a "saves" folder, an unzipped export...).
+pub fn find_save_folder(dir: &Path) -> Option<PathBuf> {
+    let has_containers = |d: &Path| {
+        std::fs::read_dir(d)
+            .map(|rd| rd.flatten().any(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false) && e.file_name().to_string_lossy().contains('~')))
+            .unwrap_or(false)
+    };
+    let tail = |d: &Path| d.join(VICTORY_USER).join(VICTORY_SCID);
+    [
+        dir.to_path_buf(),
+        tail(dir),
+        tail(&dir.join("saves")),
+        tail(&dir.join(TITLE_ID).join("saves")),
+        tail(&dir.join("data").join(TITLE_ID).join("saves")),
+    ]
+    .into_iter()
+    .find(|d| d.is_dir() && has_containers(d))
+}
+
+/// Victory's GTA VI save folder on this PC, or None (VICTORY_DATA_DIR, VICTORY_HOME\data, then
+/// %LOCALAPPDATA%\victory\data, like in Victory itself).
+pub fn victory_save_folder() -> Option<PathBuf> {
+    Emu::Victory.save_folder()
+}
+
+/// One Victory save container: (folder name, version folder, file name -> bytes).
+pub type Container = (String, String, BTreeMap<String, Vec<u8>>);
+
+/// The newest complete, self-consistent version of one Victory save container, or None.
+/// The game is often running while this runs, so Victory may be writing a save right now: an
+/// unfinished newest version is retried for a moment, then the previous complete one is used.
+pub fn read_container(folder: &Path, slot: &str) -> Option<(String, BTreeMap<String, Vec<u8>>)> {
+    // the website reads a copy, which nothing is writing to
+    let tries = if cfg!(target_family = "wasm") { 1 } else { 4 };
+    read_container_with(folder, slot, tries, std::time::Duration::from_millis(500))
+}
+
+pub fn read_container_with(folder: &Path, slot: &str, tries: usize, wait: std::time::Duration) -> Option<(String, BTreeMap<String, Vec<u8>>)> {
+    let name = slot.split('~').next().unwrap_or(slot);
+    let mut versions: Vec<(u64, String)> = std::fs::read_dir(folder.join(slot))
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            let num = n.strip_prefix('v').filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))?.parse().ok()?;
+            Some((num, n))
+        })
+        .collect();
+    versions.sort_by(|a, b| b.0.cmp(&a.0));
+    for (i, (_, ver)) in versions.iter().enumerate() {
+        let attempts = if i == 0 { tries } else { 1 };
+        for attempt in 0..attempts {
+            let d = folder.join(slot).join(ver);
+            let mut files = BTreeMap::new();
+            if let Ok(rd) = std::fs::read_dir(&d) {
+                for e in rd.flatten() {
+                    if e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                        if let Ok(b) = std::fs::read(e.path()) {
+                            files.insert(e.file_name().to_string_lossy().to_string(), b);
+                        }
+                    }
+                }
+            }
+            let good = match (files.get("0"), files.get("1"), files.get("manifest")) {
+                (Some(f0), Some(f1), Some(m)) => f0.len() >= 0x170 && *f1 == build_header_file(f0) && *m == build_manifest(name),
+                _ => false,
+            };
+            if good {
+                return Some((ver.clone(), files));
+            }
+            if attempt + 1 < attempts {
+                std::thread::sleep(wait);
+            }
+        }
+    }
+    None
+}
+
+/// Everything in this PC's Victory save that is not a story save, so the import keeps it.
+/// Victory replaces the whole saves folder on import (it keeps only the game settings), so the
+/// profile ('Player') and any other non-story container are carried over unchanged.
+/// Reading them also proves that Victory still uses the slot layout this tool writes.
+pub fn read_victory_profile(log: Log) -> Result<Vec<Container>> {
+    read_profile(Emu::Victory, log)
+}
+
+/// The profile of the emulator the saves go to (see read_victory_profile).
+pub fn read_profile(emu: Emu, log: Log) -> Result<Vec<Container>> {
+    let who = emu.display();
+    let Some(folder) = emu.save_folder() else {
+        log(&format!("No {} saves found on this PC: the game makes a new profile after the import.", who));
+        return Ok(Vec::new());
+    };
+    read_profile_in(&folder, emu, log)
+}
+
+/// The profile in this save folder (…\saves\<user>\<scid>).
+pub fn read_profile_in(folder: &Path, emu: Emu, log: Log) -> Result<Vec<Container>> {
+    let who = emu.display();
+    let mut slots: Vec<String> = std::fs::read_dir(folder)?
+        .flatten()
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    slots.sort();
+    let (mut keep, mut good, mut bad) = (Vec::new(), 0, Vec::new());
+    for slot in slots {
+        if !slot.contains('~') {
+            continue;
+        }
+        let name = slot.split('~').next().unwrap().to_string();
+        if name.starts_with("SettingsProfileSettings") {
+            continue; // Victory keeps the game settings itself
+        }
+        let got = if slot == slot_folder(&name) { read_container(folder, &slot) } else { None };
+        match got {
+            None => bad.push(slot),
+            Some((ver, files)) => {
+                good += 1;
+                if !name.starts_with("SARC") {
+                    keep.push((slot, ver, files)); // story saves are replaced by the PS5 ones
+                }
+            }
+        }
+    }
+    if !bad.is_empty() && good == 0 {
+        return Err(Error::user(format!(
+            "{}'s saves use a layout this tool does not know ({}).\nStopping so nothing gets broken. Please open an issue on GitHub.",
+            who,
+            bad.join(", ")
+        )));
+    }
+    let lost: Vec<String> = bad.iter().filter(|s| !s.starts_with("SARC")).map(|s| s.split('~').next().unwrap().to_string()).collect();
+    if !lost.is_empty() {
+        return Err(Error::user(format!(
+            "Could not read your {} profile ({}) cleanly.\nIf the game is saving right now, wait a few seconds and try again.\nStopping so your profile isn't lost. If it keeps happening, please open an issue on GitHub.",
+            who,
+            lost.join(", ")
+        )));
+    }
+    for s in &bad {
+        log(&format!("note: your old {} save {} looks damaged; it is replaced by the import anyway.", who, s.split('~').next().unwrap()));
+    }
+    if keep.is_empty() {
+        log(&format!("No {} profile found on this PC: the game makes a new one after the import.", who));
+    } else {
+        let list: Vec<String> = keep.iter().map(|(s, v, _)| format!("{} ({})", s.split('~').next().unwrap(), v)).collect();
+        log(&format!("Keeping your {} profile: {}", who, list.join(", ")));
+    }
+    Ok(keep)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_folder_chosen_in_revives_launcher_is_read() {
+        let p = |t: &str| toml_path(t, "game_data_dir");
+        assert_eq!(p("frame_rate = 60\ngame_data_dir = 'D:\\My Saves\\revive'\n"), Some(PathBuf::from(r"D:\My Saves\revive")));
+        assert_eq!(p("game_data_dir = \"D:\\\\it's\" # moved\r\n"), Some(PathBuf::from(r"D:\it's")));
+        assert_eq!(p("game_data_dir_old = 'D:\\x'\n"), None);
+        assert_eq!(p("game_data_dir = ''\n"), None);
+        assert_eq!(p("[extra_env]\ngame_data_dir = 'D:\\x'\n"), None);
+        assert_eq!(p("console = 'auto'\n"), None);
+    }
+
+    #[test]
+    fn folders_in_json_settings_are_read() {
+        let p = |t: &str| json_path(t, &["paths", "dataDir"]);
+        assert_eq!(p(r#"{"paths":{"dataDir":"D:\\My Saves\\rdna"}}"#), Some(PathBuf::from(r"D:\My Saves\rdna")));
+        assert_eq!(p(r#"{"paths":{"dataDir":" "}}"#), None);
+        assert_eq!(p(r#"{"dataDir":"D:\\x"}"#), None);
+        assert_eq!(p("not json"), None);
+        assert_eq!(json_path(r#"{"savesDir":"E:\\s"}"#, &["savesDir"]), Some(PathBuf::from(r"E:\s")));
+    }
+
+    #[test]
+    fn kelvaroqs_settings_give_its_data_folder() {
+        assert_eq!(kelvaroq_chosen(r#"{"schema_version":2,"data":"D:\\Kelvaroq\\data","profile":null,"profiles":[]}"#), Some(PathBuf::from(r"D:\Kelvaroq\data")));
+        let two = r#"{"data":"C:\\k\\data","profile":"PICK","profiles":[{"id":"aaaaaaaaaaaa","folder":"C:\\k\\profiles\\a"},{"id":"bbbbbbbbbbbb","folder":"C:\\k\\profiles\\b"}]}"#;
+        assert_eq!(kelvaroq_chosen(&two.replace("PICK", "bbbbbbbbbbbb")), Some(Path::new(r"C:\k\profiles\b").join("data")));
+        // a profile that is gone: Kelvaroq goes back to its own folder
+        assert_eq!(kelvaroq_chosen(&two.replace("PICK", "cccccccccccc")), Some(PathBuf::from(r"C:\k\data")));
+        assert_eq!(kelvaroq_chosen("{}"), None);
+        assert_eq!(kelvaroq_chosen("not json"), None);
+    }
+
+    #[test]
+    fn the_yotikz_folder_saved_in_last_comes_first() {
+        let root = std::env::temp_dir().join(format!("gta6save-yotikz-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let container = |v: &str| root.join(v).join("data").join(TITLE_ID).join("saves").join(VICTORY_USER).join(VICTORY_SCID).join("SARC0000~f3a9b4e1a0576c96");
+        std::fs::create_dir_all(container("yotikz-v2.13-windows-x64")).unwrap();
+        std::fs::create_dir_all(root.join("Yotikz-new").join("data")).unwrap();
+        std::fs::create_dir_all(root.join("something else").join("data")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::create_dir_all(container("yotikz-v2.12-windows-x64")).unwrap();
+        let found = folders_called("yotikz", &[root.clone(), root.clone()]);
+        let _ = std::fs::remove_dir_all(&root);
+        let names = ["yotikz-v2.12-windows-x64", "yotikz-v2.13-windows-x64", "Yotikz-new"];
+        assert_eq!(found, names.map(|n| root.join(n).join("data")));
+    }
+
+    #[test]
+    fn clancys_folder_saved_in_last_comes_first_and_its_chosen_folder_counts() {
+        let root = std::env::temp_dir().join(format!("gta6save-clancy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let container = |d: &Path| d.join(TITLE_ID).join("saves").join(VICTORY_USER).join(VICTORY_SCID).join("SARC0000~f3a9b4e1a0576c96");
+        std::fs::create_dir_all(container(&root.join("Clancy-1.9.8").join("data"))).unwrap();
+        std::fs::write(root.join("Clancy-1.9.8").join("Clancy Launcher.exe"), b"").unwrap();
+        // a folder without Clancy in it, and one that isn't called clancy...
+        std::fs::create_dir_all(root.join("clancy notes")).unwrap();
+        std::fs::create_dir_all(root.join("other").join("data")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        // the newer copy saves somewhere else, chosen in its launcher
+        let chosen = root.join("my saves");
+        std::fs::create_dir_all(container(&chosen)).unwrap();
+        std::fs::create_dir_all(root.join("Clancy-1.9.9").join("bin")).unwrap();
+        std::fs::write(root.join("Clancy-1.9.9").join("bin").join("clancy.exe"), b"").unwrap();
+        let ini = format!("; Clancy launcher settings\r\ngame_dir = C:\\game\r\ndata_dir = {}\r\n", chosen.display());
+        std::fs::write(root.join("Clancy-1.9.9").join("launcher.ini"), ini).unwrap();
+        let found = clancy_folders(&[root.clone()]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(found, vec![chosen, root.join("Clancy-1.9.8").join("data")]);
+        assert_eq!(clancy_chosen("data_dir = \r\n"), None);
+        assert_eq!(clancy_chosen("cache_dir = D:\\c"), None);
+    }
+
+    #[test]
+    fn larp_more_betters_folders_are_found_by_both_names() {
+        let root = std::env::temp_dir().join(format!("gta6save-lmb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for n in ["larp-more-better-v0.6.3-universal", "LarpMoreBetter-0.7.0-hotfix2", "Larp"] {
+            std::fs::create_dir_all(root.join(n).join("data")).unwrap();
+        }
+        let mut found = folders_called("larpmorebetter", &[root.clone()]);
+        let _ = std::fs::remove_dir_all(&root);
+        found.sort();
+        let mut want = vec![root.join("LarpMoreBetter-0.7.0-hotfix2").join("data"), root.join("larp-more-better-v0.6.3-universal").join("data")];
+        want.sort();
+        assert_eq!(found, want);
+    }
+
+    #[test]
+    fn tequilas_runner_data_folders_are_found() {
+        let root = std::env::temp_dir().join(format!("gta6save-tequila-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for n in ["TEQUILA", "TEQUILA-v3.1.1-portable-windows-x64"] {
+            std::fs::create_dir_all(root.join(n).join("runner").join("data")).unwrap();
+        }
+        std::fs::create_dir_all(root.join("tequila-old").join("data")).unwrap(); // no runner folder: not TEQUILA's
+        let mut found = folders_called_with("tequila", &[root.clone()], &["runner", "data"]);
+        let _ = std::fs::remove_dir_all(&root);
+        found.sort();
+        let r = |n: &str| root.join(n).join("runner").join("data");
+        let mut want = vec![r("TEQUILA"), r("TEQUILA-v3.1.1-portable-windows-x64")];
+        want.sort();
+        assert_eq!(found, want);
+        assert_eq!(Emu::from_key("tequila"), Some(Emu::Tequila));
+    }
+
+    #[test]
+    fn vcrrs_folders_are_found_with_the_chosen_data_folder() {
+        let root = std::env::temp_dir().join(format!("gta6save-vcrr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let put = |f: PathBuf, text: &str| {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, text).unwrap();
+        };
+        put(root.join("VCRR").join("bin").join("vcrr.exe"), "");
+        // unzipped with "Extract all": the VCRR folder is one deeper
+        let deep = root.join("vcrr-v0.5.1-windows-nvidia-FULL").join("VCRR");
+        put(deep.join("vcrr-launcher.exe"), "");
+        put(deep.join("options.ini"), "\u{feff}; data_dir = x\r\ngame_dir = C:\\g\r\ndata_dir = \"my saves\"\r\n");
+        std::fs::create_dir_all(root.join("vcrr notes").join("data")).unwrap(); // no vcrr in it
+        std::fs::create_dir_all(deep.join("my saves").join(TITLE_ID).join("saves").join(VICTORY_USER).join(VICTORY_SCID).join("SARC0000~1")).unwrap();
+        let found = vcrr_folders(&[root.clone()]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(found, vec![deep.join("my saves"), root.join("VCRR").join("data")]);
+
+        let dir = Path::new("v");
+        assert_eq!(vcrr_chosen("data_dir = default\n", dir), dir.join("data"));
+        assert_eq!(vcrr_chosen("data_dir =\n", dir), dir.join("data"));
+        let whole = std::env::temp_dir();
+        assert_eq!(vcrr_chosen(&format!("data_dir = a\nDATA_DIR = {}\n", whole.display()), dir), whole);
+    }
+
+    #[test]
+    fn pengvins_config_gives_its_save_folders() {
+        let (home, def) = (Path::new("/home/me"), Path::new("/home/me/.local/share/PengVIn/saves"));
+        let p = |t: &str| pengvin_chosen(t, home, def);
+        assert_eq!(p(""), [def]);
+        assert_eq!(p("game = \"/g\"\n[display]\nsaves = \"/no\"\n"), [def]);
+        assert_eq!(p("[paths]\nsaves = \"~/my saves\" # here\n"), [home.join("my saves")]);
+        assert_eq!(p("paths.saves = '/main'\n"), [Path::new("/main")]);
+        assert_eq!(
+            p("[paths]\ncache = \"/c\"\n\n[profile.old.paths]\nsaves = \"/old\"\n[profile.same.paths]\nsaves = \"/old\"\n[profile.new]\npaths.saves = \"/new\"\n"),
+            [def, Path::new("/old"), Path::new("/new")]
+        );
+    }
+
+    #[test]
+    fn vodka_continued_uses_vodkas_folder_and_is_seen_running() {
+        for e in [Emu::Vodka, Emu::VodkaContinued, Emu::LarpCity, Emu::KestrelNext] {
+            for exe in ["vodka.exe", "vodka-continued.exe", "vodka-native.exe"] {
+                assert!(e.exes().contains(&exe), "{} doesn't check for {exe}", e.display());
+            }
+        }
+        let (a, b) = (vodka_data_dirs(), vodka_continued_data_dirs());
+        assert!(a.iter().all(|d| b.contains(d)));
+        assert!(Emu::VodkaContinued.is_direct() && !Emu::VodkaContinued.writes_blobs());
+
+        let t = std::env::temp_dir().join(format!("gta6save-vodka-continued-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let make = |n: &str, files: &[(&str, &str)]| {
+            let d = t.join(n);
+            std::fs::create_dir_all(&d).unwrap();
+            files.iter().for_each(|(f, text)| std::fs::write(d.join(f), text).unwrap());
+            d
+        };
+        // a normal copy: its settings are in %APPDATA%, so its folder isn't looked in
+        std::fs::create_dir_all(make("vodka-continued-win64", &[]).join("data")).unwrap();
+        make("vodka-1.0", &[("vodka-portable.txt", "")]);
+        assert!(vodka_continued_portable(std::slice::from_ref(&t)).is_empty());
+        let marked = make("Vodka Continued 1.1.2", &[("vodka-portable.txt", "")]);
+        assert_eq!(vodka_continued_portable(std::slice::from_ref(&t)), [marked.join("data")]);
+        let chosen = make("chosen", &[]);
+        let text = serde_json::json!({ "paths": { "dataDir": chosen } }).to_string();
+        let set = make("Vodka Continued 1.1.2", &[("launcher-config.json", &text)]);
+        assert_eq!(launcher_config_dir(&set), Some(chosen.clone()));
+        if cfg!(windows) {
+            assert_eq!(vodka_continued_portable(std::slice::from_ref(&t)), [chosen]);
+        }
+        assert_eq!(launcher_config_dir(&make("empty", &[("launcher-config.json", r#"{"paths":{"dataDir":""}}"#)])), None);
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn kestrels_engine_saved_in_last_comes_first() {
+        let t = std::env::temp_dir().join(format!("gta6save-kestrel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let home = t.join("Kestrel-Next-v0.40.0-win64");
+        let (classic, native, vr) = (home.join("data"), home.join("native").join("data"), home.join("native").join("vr-data"));
+        let save = |data: &Path, name: &str| {
+            std::fs::create_dir_all(data.join(TITLE_ID).join("saves").join(VICTORY_USER).join(VICTORY_SCID).join(name)).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        };
+        let found = || kestrel_folders(&[t.clone()]);
+        assert!(found().is_empty());
+        save(&classic, "SARC0000");
+        assert_eq!(found(), [classic.clone()]);
+        // Native is there but was never started: its saves would begin as Classic's
+        std::fs::create_dir_all(&native).unwrap();
+        assert_eq!(found(), [classic.clone(), native.clone()]);
+        save(&native, "SARC0000");
+        assert_eq!(found(), [native.clone(), classic.clone()]);
+        save(&vr, "SARC0000");
+        save(&classic, "SARC0001");
+        assert_eq!(found(), [classic, vr, native]);
+        assert!(Emu::KestrelNext.exes().contains(&"Kestrel-Native.exe") && Emu::ClancyLarp.exes().contains(&"clancy-game.exe"));
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn suspect_is_found_under_both_names_and_engines() {
+        let t = std::env::temp_dir().join(format!("gta6save-suspect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let homes = || suspect_homes(&t, Path::to_path_buf);
+        let put = |p: &Path, text: &str| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        let (new, old) = (t.join("Suspect"), t.join("VIctorySuspect"));
+        // nothing there yet, then only the folder from before 3.0.0
+        assert_eq!(homes(), [new.clone(), old.clone()]);
+        std::fs::create_dir_all(old.join("data").join(TITLE_ID)).unwrap();
+        assert_eq!(homes(), [old.clone(), new.clone()]);
+        // both, and a 3.x launcher uses the new one
+        put(&new.join("launcher").join("home.lock"), "");
+        assert_eq!(homes(), [new.clone(), old.clone()]);
+        // a folder the player chose; one that isn't there now is passed over
+        let chosen = t.join("my games");
+        put(&new.join("home.txt"), &format!("\u{feff}{}\r\n", chosen.display()));
+        assert_eq!(homes(), [new.clone(), old.clone()]);
+        std::fs::create_dir_all(&chosen).unwrap();
+        assert_eq!(homes(), [chosen, new.clone(), old]);
+        // the engine chosen in the launcher comes first
+        let (classic, native) = (new.join("data"), new.join("native").join("home").join("data"));
+        assert_eq!(suspect_engines(&new), [classic.clone(), native.clone()]);
+        put(&new.join("launcher").join("config.json"), r#"{"lang":"en","engine":"native"}"#);
+        assert_eq!(suspect_engines(&new), [native.clone(), classic.clone()]);
+        put(&new.join("launcher").join("config.json"), r#"{"engine":"classic"}"#);
+        assert_eq!(suspect_engines(&new), [classic, native]);
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn every_emulator_is_found_by_its_key() {
+        for e in Emu::ALL {
+            assert_eq!(Emu::from_key(e.key()), Some(e));
+        }
+        assert_eq!(Emu::from_key("GIMZZY"), Some(Emu::Gimmzy));
+        assert_eq!(Emu::from_key("clancy"), Some(Emu::ClancyLarp));
+        assert_eq!(Emu::from_key("LMB"), Some(Emu::LarpMoreBetter));
+        assert!(Emu::Palmline.writes_blobs() && !Emu::PengVin.writes_blobs());
+        assert!(!Emu::Tequila.writes_blobs() && Emu::Tequila.is_direct());
+        for e in [Emu::Suspect, Emu::Coroq, Emu::Vcrr] {
+            assert!(e.is_direct() && !e.writes_blobs() && !e.exes().is_empty());
+        }
+        assert!(Emu::ClancyLarp.writes_blobs() && !Emu::Vodka.writes_blobs());
+    }
+}
